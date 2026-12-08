@@ -1,0 +1,120 @@
+# Fill the Buffer queue from queue.csv.
+#
+# Schedule and volume for the daily job (the script reads these; they override config.py):
+#   POSTS_PER_DAY: how many new posts one America/New_York day may add
+#   POST_TIMES:    clock times in TIMEZONE, used as customScheduled dueAt values
+#   TIMEZONE:      IANA timezone for those clock times
+#
+# 12:30 UTC is 7:30am Eastern Standard Time and 8:30am Eastern Daylight Time,
+# both before the 9:00am America/New_York slot.
+#
+# There is no push trigger. queue.csv is committed with the default GITHUB_TOKEN,
+# which does not start a new workflow run, so the commit cannot retrigger this file.
+
+name: Push queue to Buffer
+
+on:
+  schedule:
+    - cron: "30 12 * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max posts to push this run. Leave empty to use POSTS_PER_DAY. Set to 1 to push exactly one post."
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Print the posts that would be sent and do not call Buffer write endpoints."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  POSTS_PER_DAY: "3"
+  POST_TIMES: "09:00,14:00,20:00"
+  TIMEZONE: "America/New_York"
+  PYTHONUNBUFFERED: "1"
+
+concurrency:
+  group: buffer-queue-push
+  cancel-in-progress: false
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Buffer secrets
+        id: guard
+        env:
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${BUFFER_API_KEY//[[:space:]]/}" ]; then
+            echo "::notice title=Buffer secrets::BUFFER_API_KEY is not set. Add it under Settings > Secrets and variables > Actions. Skipping this run; Buffer was not called."
+            missing=1
+          fi
+          if [ -z "${BUFFER_CHANNEL_ID//[[:space:]]/}" ]; then
+            echo "::notice title=Buffer secrets::BUFFER_CHANNEL_ID is not set. Add it under Settings > Secrets and variables > Actions. Skipping this run; Buffer was not called."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
+        run: pip install -r requirements.txt
+
+      - name: Push queued posts to Buffer
+        id: push
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
+          LIMIT: ${{ inputs.limit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(python push_to_buffer.py)
+          if [ -n "${LIMIT}" ] && [ "${LIMIT}" != "null" ]; then
+            cmd+=(--limit "${LIMIT}")
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            cmd+=(--dry-run)
+          fi
+          echo "Running: ${cmd[*]}"
+          "${cmd[@]}"
+
+      - name: Commit queue.csv if it changed
+        if: steps.guard.outputs.skip != 'true' && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- queue.csv
+          if git diff --cached --quiet; then
+            echo "queue.csv unchanged; not committing."
+            exit 0
+          fi
+          git commit -m "Update queue.csv after Buffer push"
+          git push origin HEAD
